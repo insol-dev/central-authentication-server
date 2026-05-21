@@ -36,18 +36,16 @@ class CasController extends Controller
         $token = $request->query('token');
         logger()->info('CasController: Callback hit', ['token' => substr($token, 0, 10)]); // Log entry
         
+        $dashboardPath = config('cas-client.routes.user_dashboard', '/dashboard');
+
         if (!$token) {
-            $serverUrl = config('cas-client.server_url');
-            $dashboardPath = config('cas-client.routes.user_dashboard', '/user/dashboard');
-            return redirect($serverUrl . $dashboardPath . '?error=' . urlencode('No token provided'));
+            return redirect($dashboardPath)->withErrors(['cas' => 'No authentication token provided']);
         }
 
         $user = $this->casAuth->validateToken($token);
         
         if (!$user) {
-            $serverUrl = config('cas-client.server_url');
-            $dashboardPath = config('cas-client.routes.user_dashboard', '/user/dashboard');
-            return redirect($serverUrl . $dashboardPath . '?error=' . urlencode('Invalid or expired token'));
+            return redirect($dashboardPath)->withErrors(['cas' => 'Invalid or expired authentication token']);
         }
 
         // Store user data in session
@@ -90,9 +88,9 @@ class CasController extends Controller
             \Illuminate\Support\Facades\Auth::login($localUser);
             logger()->info('Auth::login called successfully', ['user_id' => \Illuminate\Support\Facades\Auth::id()]);
         } catch (\Exception $e) {
-            // Log error but continue with session-based CAS auth
             logger()->error('Failed to login local user: ' . $e->getMessage());
             logger()->error($e->getTraceAsString());
+            
         }
         
         // If this is an API request, return JSON
@@ -104,8 +102,8 @@ class CasController extends Controller
             ]);
         }
 
-        // Redirect to intended URL or home
-        return redirect('/home')->with('success', 'Successfully logged in via CAS');
+        // Redirect to the URL the user originally intended to visit, or fall back to configured dashboard
+        return redirect()->intended($dashboardPath)->with('success', 'Successfully logged in via CAS');
     }
 
     /**

@@ -77,7 +77,7 @@ return [
         'middleware' => ['web'],
 
         // Where to redirect after successful login
-        'user_dashboard' => env('CAS_USER_DASHBOARD', '/home'),
+        'user_dashboard' => env('CAS_USER_DASHBOARD', '/dashboard'),
     ],
 
     /*
