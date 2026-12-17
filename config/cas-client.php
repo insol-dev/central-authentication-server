@@ -94,7 +94,7 @@ return [
         'create_local_users' => true,
 
         // The Eloquent User model to use (Ensure it uses CasUserTrait)
-        'model' => env('CAS_USER_MODEL', 'App\Models\Auth\User'),
+        'model' => env('CAS_USER_MODEL', 'App\Models\User'),
 
         'defaults' => [
             'user_type' => 'Guest',

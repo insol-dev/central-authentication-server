@@ -108,6 +108,7 @@ class InstallCommand extends Command
             'CAS_CLIENT_SECRET' => 'your_client_secret',
             'CAS_CREATE_LOCAL_USERS' => 'true',
             'CAS_USER_DASHBOARD' => '/dashboard',
+            'CAS_USER_MODEL' => 'App\\Models\\User',
         ];
 
         foreach ($newVars as $key => $value) {
