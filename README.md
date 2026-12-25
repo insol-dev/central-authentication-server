@@ -506,10 +506,10 @@ Go through this list before you update. Most applications need only the last ste
 | calls `SignatureClient`, or uses `firebase/php-jwt` without requiring it | see the [table below](#what-changed) |
 | has published the middleware or the routes of the package | compare your copies with the new files |
 
-Then update:
+Then update. `composer update` alone stays on version 1, so ask for version 2:
 
 ```bash
-composer update insol-dev/central-authentication-server
+composer require insol-dev/central-authentication-server:^2.0
 php artisan config:clear
 php artisan route:clear
 ```
