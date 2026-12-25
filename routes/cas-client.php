@@ -18,10 +18,9 @@ Route::prefix(config('cas-client.routes.prefix', 'cas'))
         
         // User endpoint
         Route::get('/user', [CasController::class, 'user'])->name('cas.user');
-
-        // Internal CAS validation endpoint
-        Route::post('/auth/validate', [CasController::class, 'validateCredentials'])->name('cas.validate.internal');
     });
 
-// Global validation endpoint for One System compatibility
-Route::middleware(['api'])->post('/auth/validate', [CasController::class, 'validateCredentials'])->name('cas.validate.global');
+// One System looks for it at this address. The api middleware asks for no CSRF token.
+if (config('cas-client.credential_check.enabled', true)) {
+    Route::post('/auth/validate', [CasController::class, 'validateCredentials'])->middleware(['api'])->name('cas.validate.global');
+}

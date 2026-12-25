@@ -56,10 +56,11 @@ class CasClientServiceProvider extends ServiceProvider
             __DIR__.'/../routes/cas-client.php' => base_path('routes/cas-client.php'),
         ], 'cas-client-routes');
 
-        // Load Migrations
-        $this->loadMigrationsFrom(__DIR__.'/../database/migrations');
-
-
+        // Publish the page for people who cannot be signed in
+        $this->loadViewsFrom(__DIR__.'/../resources/views', 'cas-client');
+        $this->publishes([
+            __DIR__.'/../resources/views' => resource_path('views/vendor/cas-client'),
+        ], 'cas-client-views');
 
         // Load routes
         if (config('cas-client.routes.enabled', true)) {

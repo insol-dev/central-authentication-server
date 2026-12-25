@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<phpunit bootstrap="vendor/autoload.php" colors="true">
+    <php>
+        <!-- Every request gets an application of its own. Old Laravel versions keep them all in memory. -->
+        <ini name="memory_limit" value="1G"/>
+    </php>
+    <testsuites>
+        <testsuite name="Laravel CAS client">
+            <directory>tests</directory>
+        </testsuite>
+    </testsuites>
+</phpunit>

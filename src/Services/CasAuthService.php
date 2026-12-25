@@ -2,24 +2,32 @@
 
 namespace CasSystem\LaravelClient\Services;
 
+use CasSystem\LaravelClient\Support\EventLog;
+use CasSystem\LaravelClient\Support\UrlToken;
+use CasSystem\LaravelClient\Support\UserCache;
 use GuzzleHttp\Client;
-use GuzzleHttp\Exception\RequestException;
-use Firebase\JWT\JWT;
-use Firebase\JWT\Key;
-use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\Cache;
+use GuzzleHttp\Psr7\Uri;
+use GuzzleHttp\Psr7\UriResolver;
 
 class CasAuthService
 {
+    const DEFAULT_TIMEOUT = 30;
+
     protected $config;
     protected $httpClient;
 
     public function __construct(array $config)
     {
         $this->config = $config;
+        $timeout = $config['timeout'] ?? null;
+
         $this->httpClient = new Client([
-            'timeout' => $config['timeout'] ?? 30,
+            // Guzzle takes 0 for "no limit".
+            'timeout' => is_numeric($timeout) && $timeout > 0 ? (float) $timeout : self::DEFAULT_TIMEOUT,
+            // The next address would get the token and the client secret.
+            'allow_redirects' => false,
             'verify' => $config['verify_ssl'] ?? true,
+            'http_errors' => false,
         ]);
     }
 
@@ -34,176 +42,193 @@ class CasAuthService
             'redirect_uri' => $returnUrl ?: $this->config['callback_url'],
         ];
 
-        return $this->config['server_url'] . '/sso/login?' . http_build_query($params);
+        // The /sso/login redirect is followed by the END USER'S BROWSER, so it
+        // must use the PUBLIC, browser-reachable CAS base when one is configured
+        // (split-horizon deploys: the browser cannot reach the internal back-
+        // channel host used for token validation). Falls back to server_url so
+        // single-url setups keep working unchanged. Only the login URL uses this;
+        // all server-to-server calls below keep using server_url.
+        $loginBaseUrl = ($this->config['public_url'] ?? null) ?: $this->config['server_url'];
+
+        return $loginBaseUrl . '/sso/login?' . http_build_query($params);
     }
 
     /**
      * Generate SSO Token using Client Credentials for a specific user
      * Enhanced security: Uses client_id + client_secret + username instead of password
+     *
+     * Use the returned token at once and do not store it.
      */
     public function generateSSOToken(string $username): ?array
     {
-        try {
-            $timestamp = time();
-            $clientId = $this->config['client_id'];
-            
-            $requestData = [
-                'client_id' => $this->config['client_id'],
-                'client_secret' => $this->config['client_secret'],
-                'username' => $username
-            ];
+        $reply = $this->askAsClient('/api/sso/token', ['username' => $username]);
 
-            $headers = [
-                'Content-Type' => 'application/json',
-                'X-Client-ID' => $clientId,
-                'X-Timestamp' => $timestamp,
-            ];
-
-            // Add signature if enabled
-            if ($this->config['enable_signature_validation'] ?? false) {
-                $signature = $this->generateSignature(
-                    'POST',
-                    '/api/sso/token',
-                    $requestData,
-                    $timestamp,
-                    $clientId
-                );
-                $headers['X-Signature'] = $signature;
-            }
-
-            $response = $this->httpClient->post(
-                $this->config['server_url'] . '/api/sso/token',
-                [
-                    'headers' => $headers,
-                    'json' => $requestData,
-                ]
-            );
-
-            $data = json_decode($response->getBody()->getContents(), true);
-
-            if ($response->getStatusCode() === 200 && isset($data['token'])) {
-                return $data;
-            }
-
-            return null;
-        } catch (RequestException $e) {
-            Log::error('CAS SSO token generation failed', [
-                'error' => $e->getMessage(),
-                'username' => $username,
-                'client_id' => $this->config['client_id']
-            ]);
-            return null;
-        }
+        return isset($reply['token']) ? $reply : null;
     }
 
     /**
      * Validate SSO token with CAS server using Client Credentials
      * Enhanced security: Uses client_id + client_secret instead of username/password
+     *
+     * This always asks the server, which accepts a token once. Everything but a
+     * clear yes gives null. The token has no further use: do not store it.
+     *
+     * If the token is in the URL of the current request, it is taken out of
+     * there, because Laravel stores that URL in the session.
      */
     public function validateToken(string $token): ?array
     {
-        Log::info('CasAuthService: Validating token', ['token_sub' => substr($token, 0, 10)]);
+        UrlToken::hide($token);
 
-        try {
-            $timestamp = time();
-            $clientId = $this->config['client_id'];
-            
-            $requestData = [
-                'token' => $token,
-                'client_id' => $this->config['client_id'],
-                'client_secret' => $this->config['client_secret']
-            ];
+        $reply = $this->askAsClient('/api/sso/validate', ['token' => $token]);
 
-            Log::info('CasAuthService: Validation Request Config', [
-                'url' => $this->config['server_url'] . '/api/sso/validate',
-                'client_id' => $clientId,
-                // 'secret' => '***', // Don't log secret
-            ]);
-
-            $headers = [
-                'Content-Type' => 'application/json',
-                'X-Client-ID' => $clientId,
-                'X-Timestamp' => $timestamp,
-            ];
-
-            // Add signature if enabled
-            if ($this->config['enable_signature_validation'] ?? false) {
-                $signature = $this->generateSignature(
-                    'POST',
-                    '/api/sso/validate',
-                    $requestData,
-                    $timestamp,
-                    $clientId
-                );
-                $headers['X-Signature'] = $signature;
-            }
-
-            $response = $this->httpClient->post(
-                $this->config['server_url'] . '/api/sso/validate',
-                [
-                    'headers' => $headers,
-                    'json' => $requestData,
-                ]
-            );
-
-            Log::info('CasAuthService: Response Code', ['code' => $response->getStatusCode()]);
-
-            $content = $response->getBody()->getContents();
-            Log::info('CasAuthService: Response Body', ['body' => $content]);
-
-            $data = json_decode($content, true);
-
-            if ($response->getStatusCode() === 200 && isset($data['user'])) {
-                // Cache user data
-                $cacheKey = "cas_user_" . md5($token);
-                Cache::put($cacheKey, $data['user'], now()->addMinutes(60));
-                return $data['user'];
-            }
-
-            Log::error('CasAuthService: Validation failed', ['data' => $data]);
-            return null;
-        } catch (\Exception $e) {
-            Log::error('CAS token validation failed', [
-                'error' => $e->getMessage(),
-                'trace' => $e->getTraceAsString(),
-                'token' => substr($token, 0, 10) . '...',
-            ]);
+        if ($reply === null) {
             return null;
         }
+
+        $user = $reply['user'] ?? null;
+
+        if (($reply['valid'] ?? null) !== true || ! $this->isUser($user)) {
+            EventLog::warning('The CAS server did not confirm a token');
+
+            return null;
+        }
+
+        $this->cache()->put(UserCache::key($token), $user);
+
+        return $user;
+    }
+
+    private function isUser($user): bool
+    {
+        $isText = function ($value) {
+            return is_string($value) && trim($value) !== '';
+        };
+
+        return is_array($user)
+            && (is_int($user['id'] ?? null) || $isText($user['id'] ?? null))
+            && $isText($user['username'] ?? null);
     }
 
     /**
-     * Get user from token (cached)
+     * Get the user of a token that validateToken() has accepted, without asking
+     * the server again. Always null unless cache.enabled is on.
+     *
+     * Do not sign anybody in with this: a token that was part of a URL may be
+     * known to others.
      */
     public function getUserFromToken(string $token): ?array
     {
-        return Cache::get("cas_user_" . md5($token));
+        return $this->cache()->user(UserCache::key($token));
     }
 
     /**
      * Logout from CAS server
+     *
+     * The token is only used to remove its user from the cache. It is not sent.
      */
     public function logout(?string $token = null): bool
     {
-        try {
-            if ($token) {
-                Cache::forget("cas_user_" . md5($token));
-            }
+        if ($token) {
+            $this->cache()->forget(UserCache::key($token));
+        }
 
-            $response = $this->httpClient->post(
-                $this->config['server_url'] . '/api/logout',
-                [
-                    'headers' => [
-                        'Content-Type' => 'application/json',
-                    ],
-                ]
+        return $this->post('/api/logout', ['headers' => ['Content-Type' => 'application/json']]) !== null;
+    }
+
+    /**
+     * Send a request that proves who we are. Null unless the reply is JSON.
+     */
+    private function askAsClient(string $path, array $data): ?array
+    {
+        $timestamp = time();
+        $data += ['client_id' => $this->config['client_id'], 'client_secret' => $this->config['client_secret']];
+        $headers = ['X-Client-ID' => $data['client_id'], 'X-Timestamp' => $timestamp];
+
+        if (($this->config['enable_signature_validation'] ?? false) && $this->signatureSecret() !== null) {
+            $headers['X-Signature'] = $this->generateSignature('POST', $path, $data, $timestamp, (string) $data['client_id']);
+        }
+
+        $response = $this->post($path, ['headers' => $headers, 'json' => $data]);
+
+        if ($response === null) {
+            return null;
+        }
+
+        $reply = json_decode((string) $response->getBody(), true);
+
+        if (! is_array($reply)) {
+            EventLog::warning('The reply of the CAS server to ' . $path . ' is not JSON');
+
+            return null;
+        }
+
+        return $reply;
+    }
+
+    /**
+     * The reply of the server, or null if that is anything but a 200.
+     *
+     * @return \Psr\Http\Message\ResponseInterface|null
+     */
+    private function post(string $path, array $options)
+    {
+        try {
+            $response = $this->httpClient->post($this->config['server_url'] . $path, $options);
+        } catch (\Throwable $e) {
+            EventLog::error('The CAS server gave no reply to ' . $path, $e);
+
+            return null;
+        }
+
+        $status = $response->getStatusCode();
+
+        if ($status >= 300 && $status < 400) {
+            EventLog::warning(
+                'The CAS server answered ' . $path . ' with a redirect, which is not followed. Set CAS_SERVER_URL to'
+                . ' the address that answers the request itself.',
+                ['status' => $status, 'target' => $this->targetOf($response->getHeaderLine('Location'))]
             );
 
-            return $response->getStatusCode() === 200;
-        } catch (RequestException $e) {
-            Log::error('CAS logout failed', ['error' => $e->getMessage()]);
-            return false;
+            return null;
         }
+
+        if ($status !== 200) {
+            EventLog::warning('The CAS server refused ' . $path, ['status' => $status]);
+
+            return null;
+        }
+
+        return $response;
+    }
+
+    /**
+     * Scheme and host. The rest of the address can hold the token.
+     */
+    private function targetOf(string $location): string
+    {
+        try {
+            $target = UriResolver::resolve(new Uri($this->config['server_url']), new Uri($location));
+        } catch (\InvalidArgumentException $e) {
+            return 'unknown';
+        }
+
+        return $location === '' ? 'unknown' : (string) (new Uri())
+            ->withScheme($target->getScheme())->withHost($target->getHost())->withPort($target->getPort());
+    }
+
+    private function cache(): UserCache
+    {
+        return new UserCache($this->config['cache'] ?? []);
+    }
+
+    private function signatureSecret(): ?string
+    {
+        $secret = $this->config['signature_secret'] ?? null;
+
+        // The default of older versions, which everybody knows. It may still be
+        // in a published configuration.
+        return $secret === '' || $secret === 'default-signature-secret' ? null : $secret;
     }
 
     /**
@@ -220,8 +245,7 @@ class CasAuthService
             $clientId
         ]);
 
-        $secretKey = $this->config['signature_secret'] ?? 'default-signature-secret';
-        return 'sha256=' . hash_hmac('sha256', $payload, $secretKey);
+        return 'sha256=' . hash_hmac('sha256', $payload, $this->signatureSecret());
     }
 
     /**

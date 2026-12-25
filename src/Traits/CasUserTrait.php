@@ -2,6 +2,12 @@
 
 namespace CasSystem\LaravelClient\Traits;
 
+/**
+ * Makes the four cas_* columns fillable that version 1.0.5 and older added to
+ * the users table.
+ *
+ * @deprecated The package neither creates nor reads nor writes these columns.
+ */
 trait CasUserTrait
 {
     /**

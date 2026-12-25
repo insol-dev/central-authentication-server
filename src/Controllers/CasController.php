@@ -2,11 +2,20 @@
 
 namespace CasSystem\LaravelClient\Controllers;
 
+use Illuminate\Contracts\Auth\StatefulGuard;
 use Illuminate\Http\Request;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Routing\Controller;
+use Illuminate\Support\Facades\Auth;
 use CasSystem\LaravelClient\Services\CasAuthService;
+use CasSystem\LaravelClient\Support\CredentialCheck;
+use CasSystem\LaravelClient\Support\EventLog;
+use CasSystem\LaravelClient\Support\LocalAccounts;
+use CasSystem\LaravelClient\Support\Refusal;
+use CasSystem\LaravelClient\Support\SessionUser;
+use CasSystem\LaravelClient\Support\UrlToken;
+use CasSystem\LaravelClient\Support\UserCache;
 
 class CasController extends Controller
 {
@@ -22,10 +31,37 @@ class CasController extends Controller
      */
     public function login(Request $request): RedirectResponse
     {
-        $returnUrl = $request->query('return_url', route('cas.callback'));
-        $loginUrl = $this->casAuth->getLoginUrl($returnUrl);
-        
-        return redirect($loginUrl);
+        $returnUrl = $request->query('return_url');
+
+        // One System always returns to the callback, which goes on from there.
+        if ($request->hasSession() && $this->isOwnUrl($request, $returnUrl)) {
+            $request->session()->put('url.intended', $returnUrl);
+        }
+
+        return redirect($this->casAuth->getLoginUrl());
+    }
+
+    /**
+     * Everybody can write a link to the login page, so a return URL may only
+     * name a page of this site.
+     */
+    private function isOwnUrl(Request $request, $url): bool
+    {
+        if (! is_string($url)) {
+            return false;
+        }
+
+        $origin = $request->getSchemeAndHttpHost();
+
+        if ($url === $origin) {
+            return true;
+        }
+
+        $path = strpos($url, $origin . '/') === 0 ? substr($url, strlen($origin)) : $url;
+
+        // Browsers read "//host" and "/\host" as another site, and drop tabs
+        // and line breaks before they look.
+        return preg_match('#^/(?![/\\\\])[^\\\\\x00-\x1F\x7F]*\z#', $path) === 1;
     }
 
     /**
@@ -33,66 +69,50 @@ class CasController extends Controller
      */
     public function callback(Request $request)
     {
-        $token = $request->query('token');
-        logger()->info('CasController: Callback hit', ['token' => substr($token, 0, 10)]); // Log entry
-        
-        $dashboardPath = config('cas-client.routes.user_dashboard', '/dashboard');
+        $session = $request->session();
+        $token = UrlToken::take($request);
+        $user = null;
 
-        if (!$token) {
-            return redirect($dashboardPath)->withErrors(['cas' => 'No authentication token provided']);
+        if ($token !== null) {
+            // Ask the server even if the token is known: a token works only once.
+            $user = $this->casAuth->validateToken($token);
+            (new UserCache(config('cas-client.cache', [])))->forget(UserCache::key($token));
         }
 
-        $user = $this->casAuth->validateToken($token);
-        
         if (!$user) {
-            return redirect($dashboardPath)->withErrors(['cas' => 'Invalid or expired authentication token']);
+            // A browser may send the same request twice, and a return_url may
+            // name this page.
+            return SessionUser::get($session) && ! $request->expectsJson()
+                ? $this->toRequestedPage()
+                : Refusal::reply($request, 401, $token === null ? 'No authentication token provided' : Refusal::INVALID_TOKEN);
         }
 
-        // Store user data in session
-        $request->session()->put('cas_token', $token);
-        $request->session()->put('cas_user', $user);
-        $request->session()->put('authenticated', true);
+        $login = null;
 
-        // Attempt to login with Laravel Auth
-        try {
-            $userModel = config('cas-client.user.model', 'App\Models\User');
-            $createLocalUsers = config('cas-client.user.create_local_users', false);
-            
-            logger()->info('Attempting local login for user', ['email' => $user['email'], 'model' => $userModel]);
+        if (config('cas-client.local_login', true)) {
+            try {
+                $accounts = new LocalAccounts();
+                $account = $accounts->find($user) ?: $accounts->create($user);
+                $login = $account ? $accounts->signIn($account) : null;
 
-            $localUser = $userModel::where('email', $user['email'])->first();
-            
-            if (!$localUser) {
-                if ($createLocalUsers) {
-                    logger()->info('User not found, creating new user');
-                    // Create new user if not exists
-                    $localUser = new $userModel();
-                    $localUser->name = $user['name'] ?? $user['username'];
-                    $localUser->email = $user['email'];
-                    $localUser->password = bcrypt(\Illuminate\Support\Str::random(16));
-                    $localUser->cas_user = true; // Mark as CAS user
-                    $localUser->save();
-                    logger()->info('New user created', ['id' => $localUser->id]);
-                } else {
-                    logger()->warning('User not found locally and auto-creation disabled', ['email' => $user['email']]);
-                    // User not found and creation disabled
-                    // Clear CAS session we just set
-                    $request->session()->forget(['cas_token', 'cas_user', 'authenticated']);
-                    
-                    return redirect('/')->withErrors(['email' => 'User not found in this system.']);
+                if (! $login) {
+                    return Refusal::reply($request, 403, $accounts->whyNot($user, $account));
                 }
-            } else {
-                logger()->info('User found', ['id' => $localUser->id]);
+            } catch (\Throwable $e) {
+                EventLog::error('Sign-in refused because the local login failed', $e);
+
+                // The local login may have got half way.
+                $session->invalidate();
+
+                return Refusal::reply($request, 500, Refusal::PROBLEM_HERE);
             }
-            
-            \Illuminate\Support\Facades\Auth::login($localUser);
-            logger()->info('Auth::login called successfully', ['user_id' => \Illuminate\Support\Facades\Auth::id()]);
-        } catch (\Exception $e) {
-            logger()->error('Failed to login local user: ' . $e->getMessage());
-            logger()->error($e->getTraceAsString());
-            
         }
-        
+
+        $session->regenerate(true);
+        $session->forget('cas_token');
+        $session->put('authenticated', true);
+        SessionUser::put($session, $user, $login);
+
         // If this is an API request, return JSON
         if ($request->expectsJson()) {
             return response()->json([
@@ -102,8 +122,15 @@ class CasController extends Controller
             ]);
         }
 
-        // Redirect to the URL the user originally intended to visit, or fall back to configured dashboard
-        return redirect()->intended($dashboardPath)->with('success', 'Successfully logged in via CAS');
+        return $this->toRequestedPage()->with('success', 'Successfully logged in via CAS');
+    }
+
+    /**
+     * Redirect to the URL the user originally intended to visit, or fall back to configured dashboard
+     */
+    private function toRequestedPage(): RedirectResponse
+    {
+        return redirect()->intended(config('cas-client.routes.user_dashboard', '/dashboard'));
     }
 
     /**
@@ -111,26 +138,14 @@ class CasController extends Controller
      */
     public function user(Request $request): JsonResponse
     {
-        $user = $request->session()->get('cas_user');
-        $token = $request->session()->get('cas_token');
+        $user = SessionUser::get($request->session());
 
-        if (!$user || !$token) {
+        if (!$user) {
             return response()->json(['error' => 'Not authenticated'], 401);
         }
 
-        // Validate token is still valid
-        $freshUser = $this->casAuth->getUserFromToken($token);
-        if (!$freshUser) {
-            // Token expired, try to refresh
-            $freshUser = $this->casAuth->validateToken($token);
-            if (!$freshUser) {
-                $request->session()->forget(['cas_token', 'cas_user', 'authenticated']);
-                return response()->json(['error' => 'Token expired'], 401);
-            }
-        }
-
         return response()->json([
-            'user' => $freshUser,
+            'user' => $user,
             'authenticated' => true
         ]);
     }
@@ -140,15 +155,23 @@ class CasController extends Controller
      */
     public function logout(Request $request)
     {
-        $token = $request->session()->get('cas_token');
-        
-        // Logout from CAS server
-        $this->casAuth->logout($token);
-        
-        // Clear local session
-        $request->session()->forget(['cas_token', 'cas_user', 'authenticated']);
-        $request->session()->invalidate();
-        $request->session()->regenerateToken();
+        $session = $request->session();
+        $tokenHash = $session->get('cas_token_hash');
+
+        // Also ends a login that is remembered in a cookie.
+        if (Auth::guard() instanceof StatefulGuard) {
+            Auth::logout();
+        }
+
+        $session->invalidate();
+        $session->regenerateToken();
+
+        if ($tokenHash) {
+            (new UserCache(config('cas-client.cache', [])))->forget($tokenHash);
+        }
+
+        // Last, because the server may be slow or down.
+        $this->casAuth->logout($request->bearerToken());
 
         if ($request->expectsJson()) {
             return response()->json(['success' => true, 'message' => 'Logged out successfully']);
@@ -160,65 +183,42 @@ class CasController extends Controller
     /**
      * Validate credentials for CAS system (credential verification endpoint)
      * This endpoint is called by the CAS system to verify user credentials
+     *
+     * One System sends {username, password, validation_only: true} and accepts a
+     * 2xx reply with "valid": true. Nobody is ever signed in here, and every
+     * failure gets the same reply.
      */
     public function validateCredentials(Request $request): JsonResponse
     {
-        $request->validate([
-            'username' => 'required|string',
-            'password' => 'required|string',
-        ]);
-
-        $validationOnly = $request->boolean('validation_only', false);
-
-        $userModel = config('cas-client.user.model', 'App\Models\User');
-        
-        $user = $userModel::where('email', $request->username)
-            ->orWhere('name', $request->username)
-            ->first();
-
-        if (!$user) {
-            return response()->json([
-                'valid' => false,
-                'authenticated' => false,
-                'message' => 'User not found'
-            ], 401);
+        if (! config('cas-client.credential_check.enabled', true)) {
+            abort(404);
         }
 
-        // Verify password using Laravel's Hash facade
-        if (!\Illuminate\Support\Facades\Hash::check($request->password, $user->password)) {
-            return response()->json([
-                'valid' => false,
-                'authenticated' => false,
-                'message' => 'Invalid credentials'
-            ], 401);
+        $username = $request->input('username');
+        $password = $request->input('password');
+        $username = is_string($username) ? $username : '';
+        $password = is_string($password) ? $password : '';
+
+        $failure = ['valid' => false, 'authenticated' => false, 'message' => 'Invalid credentials'];
+
+        try {
+            $check = app(CredentialCheck::class);
+
+            if ($check->passes($username, $password, (string) $request->ip())) {
+                return response()->json([
+                    'valid' => true,
+                    'authenticated' => true,
+                    'message' => 'Credentials validated successfully'
+                ]);
+            }
+
+            if ($seconds = $check->secondsToWait()) {
+                return response()->json($failure, 429, ['Retry-After' => $seconds]);
+            }
+        } catch (\Throwable $e) {
+            EventLog::error('The credential check failed', $e);
         }
 
-        // Credentials are valid
-        if ($validationOnly) {
-            return response()->json([
-                'valid' => true,
-                'authenticated' => true,
-                'message' => 'Credentials validated successfully',
-                'user' => [
-                    'id' => $user->id,
-                    'name' => $user->name,
-                    'email' => $user->email,
-                    'validation_method' => 'password_hash_check'
-                ]
-            ]);
-        } else {
-            auth()->login($user);
-            return response()->json([
-                'valid' => true,
-                'authenticated' => true,
-                'message' => 'User authenticated successfully',
-                'user' => [
-                    'id' => $user->id,
-                    'name' => $user->name,
-                    'email' => $user->email,
-                    'session_created' => true
-                ]
-            ]);
-        }
+        return response()->json($failure, 401);
     }
 }

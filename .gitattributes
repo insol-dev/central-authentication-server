@@ -1,0 +1,8 @@
+# Not part of the published package.
+/.gitattributes     export-ignore
+/.gitignore         export-ignore
+/.phpunit.*         export-ignore
+/composer.lock      export-ignore
+/phpunit.xml.dist   export-ignore
+/tests              export-ignore
+/vendor             export-ignore

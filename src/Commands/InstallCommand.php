@@ -29,71 +29,36 @@ class InstallCommand extends Command
         $this->info('Installing Laravel CAS Client...');
 
         // 1. Publish Configuration
-        $this->info('Publishing configuration...');
-        $this->call('vendor:publish', [
-            '--tag' => 'cas-client-config',
-            '--force' => true,
-        ]);
+        $this->publishConfig();
 
-        // 2. Publish Migrations
-        $this->info('Publishing migrations...');
-        $this->call('vendor:publish', [
-            '--tag' => 'cas-client-migrations', // Assuming you have this tag or just rely on loadMigrationsFrom
-        ]);
-
-        // 3. Setup User Model
-        $userModelPath = $this->ask('Where is your User model located?', 'app/Models/User.php');
-        $this->setupUserModel($userModelPath);
-
-        // 4. Update .env
+        // 2. Update .env. The package needs no tables or columns of its own and
+        // does not change the User model.
         $this->updateEnvFile();
 
         $this->info('CAS Client installed successfully!');
-        $this->comment('Please run "php artisan migrate" to add the necessary columns to your users table.');
     }
 
-    protected function setupUserModel($path)
+    protected function publishConfig()
     {
-        $file = base_path($path);
+        $exists = File::exists(config_path('cas-client.php'));
 
-        if (!File::exists($file)) {
-            $this->error("User model not found at {$path}");
+        if ($exists && ! $this->confirm('config/cas-client.php already exists. Overwrite it?')) {
+            $this->info('Kept your config/cas-client.php.');
+
             return;
         }
 
-        $content = File::get($file);
-
-        // Check if Trait is already imported
-        if (strpos($content, 'CasUserTrait') !== false) {
-            $this->info('CasUserTrait already added to User model.');
-            return;
-        }
-
-        // Add Use Statement
-        $traitNamespace = 'use CasSystem\\LaravelClient\\Traits\\CasUserTrait;';
-        
-        if (strpos($content, $traitNamespace) === false) {
-            $content = preg_replace(
-                '/^namespace\s+.*;/m',
-                '$0' . "\n\n" . "use CasSystem\LaravelClient\Traits\CasUserTrait;",
-                $content
-            );
-        }
-
-        if (preg_match('/class\s+User\s+extends\s+Authenticatable\s*\{/', $content)) {
-             $content = preg_replace(
-                '/(class\s+User\s+extends\s+Authenticatable\s*\{)/',
-                '$1' . "\n    use CasUserTrait;",
-                $content
-            );
-            $this->info('Added CasUserTrait to User model.');
-        } else {
-            $this->warn('Could not automatically add CasUserTrait to class definition. Please add "use CasUserTrait;" manually.');
-        }
-
-        File::put($file, $content);
+        $this->info('Publishing configuration...');
+        $this->call('vendor:publish', [
+            '--tag' => 'cas-client-config',
+            '--force' => $exists,
+        ]);
     }
 
+    /**
+     * Add missing keys at the end of .env. Existing values are never changed or
+     * printed.
+     */
     protected function updateEnvFile()
     {
         $envPath = base_path('.env');
@@ -108,16 +73,19 @@ class InstallCommand extends Command
             'CAS_CLIENT_SECRET' => 'your_client_secret',
             'CAS_CREATE_LOCAL_USERS' => 'true',
             'CAS_USER_DASHBOARD' => '/dashboard',
-            'CAS_USER_MODEL' => 'App\\Models\\User',
         ];
 
-        foreach ($newVars as $key => $value) {
-            if (strpos($content, $key) === false) {
-                $content .= "\n{$key}={$value}";
-                $this->info("Added {$key} to .env");
-            }
+        $missing = array_filter($newVars, function ($key) use ($content) {
+            return strpos($content, $key) === false;
+        }, ARRAY_FILTER_USE_KEY);
+
+        if (! $missing || ! $this->confirm('Add these keys to .env: ' . implode(', ', array_keys($missing)) . '?', true)) {
+            return;
         }
 
-        File::put($envPath, $content);
+        foreach ($missing as $key => $value) {
+            File::append($envPath, "\n{$key}={$value}");
+            $this->info("Added {$key} to .env");
+        }
     }
 }

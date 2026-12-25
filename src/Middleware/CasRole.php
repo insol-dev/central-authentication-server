@@ -5,6 +5,7 @@ namespace CasSystem\LaravelClient\Middleware;
 use Closure;
 use Illuminate\Http\Request;
 use CasSystem\LaravelClient\Services\CasAuthService;
+use CasSystem\LaravelClient\Support\SessionUser;
 
 class CasRole
 {
@@ -18,9 +19,10 @@ class CasRole
     /**
      * Handle an incoming request.
      */
-    public function handle(Request $request, Closure $next, string ...$roles): mixed
+    public function handle(Request $request, Closure $next, string ...$roles)
     {
-        $user = $request->session()->get('cas_user');
+        $user = $request->attributes->get('cas_user')
+            ?: ($request->hasSession() ? SessionUser::get($request->session()) : null);
 
         if (!$user) {
             return response()->json(['message' => 'Unauthenticated.'], 401);

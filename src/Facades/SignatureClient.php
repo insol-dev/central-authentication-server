@@ -4,6 +4,9 @@ namespace CasSystem\LaravelClient\Facades;
 
 use Illuminate\Support\Facades\Facade;
 
+/**
+ * @deprecated See CasSystem\LaravelClient\Services\SignatureClient.
+ */
 class SignatureClient extends Facade
 {
     /**
